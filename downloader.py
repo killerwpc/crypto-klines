@@ -1,6 +1,10 @@
 """
-币安 USDT 永续合约 K线数据下载器
+币安现货 K线数据下载器（昨天整天数据）
 支持多币种 × 多周期，保存为 CSV，打包 ZIP 后发邮件
+
+使用现货 API（api.binance.com）而非合约 API（fapi），
+避免 451 地区封锁问题，并且对所有 IP 地区开放。
+每次只拉昨天一整天（UTC 00:00 ~ 23:59:59）的数据。
 """
 
 import os
@@ -14,9 +18,8 @@ from datetime import datetime, timezone, timedelta
 # ── 配置 ──────────────────────────────────────────────
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]
 INTERVALS = ["15m", "1h", "4h", "1d"]
-LOOKBACK_DAYS = 30          # 每次下载最近 N 天的数据
-MAX_LIMIT = 1500            # 每次 API 请求最多 1500 根 K 线
-BASE_URL = "https://fapi.binance.com/fapi/v1/klines"
+MAX_LIMIT = 1000            # 现货 API 单次最多 1000 根 K 线
+BASE_URL = "https://api.binance.com/api/v3/klines"
 
 # 邮件配置（从环境变量读取）
 SENDER_EMAIL    = os.environ.get("SENDER_EMAIL", "")
@@ -52,7 +55,7 @@ def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> list
             "limit": MAX_LIMIT,
         }
         try:
-            resp = requests.get(BASE_URL, params=params, timeout=15)
+            resp = requests.get(BASE_URL, params=params, timeout=20)
             resp.raise_for_status()
             data = resp.json()
         except Exception as e:
@@ -64,7 +67,7 @@ def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> list
 
         all_klines.extend(data)
         current = data[-1][6] + 1   # close_time + 1ms
-        time.sleep(0.1)             # 避免触发频率限制
+        time.sleep(0.2)             # 避免触发频率限制
 
     return all_klines
 
@@ -81,10 +84,17 @@ def save_csv(klines: list, filepath: str):
 # ── 主流程 ────────────────────────────────────────────
 def run():
     now_utc = datetime.now(timezone.utc)
-    end_ms = int(now_utc.timestamp() * 1000)
-    start_ms = int((now_utc - timedelta(days=LOOKBACK_DAYS)).timestamp() * 1000)
 
-    date_str = now_utc.strftime("%Y%m%d")
+    # 只拉昨天整天（UTC 00:00:00 ~ 23:59:59.999）
+    yesterday = (now_utc - timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    start_ms = int(yesterday.timestamp() * 1000)
+    end_ms   = int((yesterday + timedelta(days=1) - timedelta(milliseconds=1)).timestamp() * 1000)
+    date_str = yesterday.strftime("%Y%m%d")
+
+    print(f"下载日期范围：{yesterday.strftime('%Y-%m-%d')} UTC (昨天整天)")
+    print(f"  start_ms={start_ms}  end_ms={end_ms}")
     tmpdir = tempfile.mkdtemp()
     zip_path = os.path.join(tmpdir, f"crypto_klines_{date_str}.zip")
 
