@@ -1,0 +1,50 @@
+name: 每日币安K线数据下载
+
+on:
+  schedule:
+    # UTC 01:00 = 北京时间 09:00，每天自动执行
+    - cron: '0 1 * * *'
+  workflow_dispatch:  # 保留手动触发入口
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  download-klines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download klines and send email
+        env:
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          SENDER_PASSWORD: ${{ secrets.SENDER_PASSWORD }}
+          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+        run: |
+          python run.py 2>&1 | tee run.log
+          exit_code=${PIPESTATUS[0]}
+          echo "=== 运行日志 ==="
+          cat run.log
+          exit $exit_code
+
+      - name: Upload zip on failure (debug)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: klines-debug
+          path: |
+            run.log
+          if-no-files-found: ignore
+          retention-days: 3

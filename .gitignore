@@ -1,0 +1,22 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+
+# Distribution / packaging
+.env
+*.egg-info/
+dist/
+build/
+
+# Local test outputs
+*.zip
+*.csv
+run.log
+latest_*.html
+
+# Virtual environments
+venv/
+env/
+.venv/

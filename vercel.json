@@ -1,0 +1,16 @@
+{
+  "version": 2,
+  "name": "crypto-kline-downloader",
+  "builds": [
+    {
+      "src": "api/*.py",
+      "use": "@vercel/python"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/api/(.*)",
+      "dest": "/api/$1.py"
+    }
+  ]
+}
