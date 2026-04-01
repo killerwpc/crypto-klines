@@ -1,10 +1,18 @@
 """
-币安现货 K线数据下载器（昨天整天数据）
+OKX K线数据下载器（昨天整天数据）
 支持多币种 × 多周期，保存为 CSV，打包 ZIP 后发邮件
 
-使用现货 API（api.binance.com）而非合约 API（fapi），
-避免 451 地区封锁问题，并且对所有 IP 地区开放。
+使用 OKX 公开 API（www.okx.com/api/v5/market/history-candles），
+无需 API Key，对全球 IP 开放（GitHub Actions 可正常访问）。
 每次只拉昨天一整天（UTC 00:00 ~ 23:59:59）的数据。
+
+OKX K线字段：ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm
+  ts        - 开盘时间（毫秒时间戳）
+  o/h/l/c   - 开高低收价格
+  vol       - 成交量（张数，对应 BTC 合约则是张）
+  volCcy    - 成交量（币种单位，e.g. BTC）
+  volCcyQuote - 成交额（USDT）
+  confirm   - 是否已完成该K线（0=未完成 1=已完成）
 """
 
 import os
@@ -16,59 +24,76 @@ import tempfile
 from datetime import datetime, timezone, timedelta
 
 # ── 配置 ──────────────────────────────────────────────
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]
-INTERVALS = ["15m", "1h", "4h", "1d"]
-MAX_LIMIT = 1000            # 现货 API 单次最多 1000 根 K 线
-BASE_URL = "https://api.binance.com/api/v3/klines"
+# OKX 品种格式：BTC-USDT-SWAP（永续合约）
+SYMBOLS_OKX = ["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP", "XRP-USDT-SWAP"]
+SYMBOLS_LABEL = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]   # 用于文件命名
+
+# OKX interval 格式：1m 3m 5m 15m 30m 1H 2H 4H 6H 12H 1D 1W 1M 3M
+INTERVALS_OKX   = ["15m", "1H", "4H", "1D"]
+INTERVALS_LABEL = ["15m", "1h", "4h", "1d"]    # 用于文件命名
+
+MAX_LIMIT = 100             # OKX 单次最多 100 根（history-candles 接口）
+BASE_URL = "https://www.okx.com/api/v5/market/history-candles"
 
 # 邮件配置（从环境变量读取）
 SENDER_EMAIL    = os.environ.get("SENDER_EMAIL", "")
 SENDER_PASSWORD = os.environ.get("SENDER_PASSWORD", "")
 RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL", "killerwpc@qq.com")
 
-COLUMNS = ["open_time", "open", "high", "low", "close", "volume",
-           "close_time", "quote_volume", "trades",
-           "taker_buy_base", "taker_buy_quote", "ignore"]
+COLUMNS = ["ts", "open", "high", "low", "close",
+           "vol", "volCcy", "volCcyQuote", "confirm"]
 
 
 # ── K线下载 ───────────────────────────────────────────
-def interval_to_ms(interval: str) -> int:
-    """将 Binance interval 字符串转换为毫秒数"""
-    unit = interval[-1]
-    value = int(interval[:-1])
-    ms_map = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
-    return value * ms_map[unit]
-
-
-def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> list:
-    """分页拉取指定时间范围内的全部 K 线"""
+def fetch_klines_okx(inst_id: str, bar: str, after_ms: int, before_ms: int) -> list:
+    """
+    拉取 OKX 历史 K 线，分页拉全指定时间范围。
+    OKX history-candles 接口：
+      - after:  返回该时间戳之前的数据（不含该时间戳），即向前翻页的游标
+      - before: 返回该时间戳之后的数据（不含该时间戳）
+      - limit:  每次最多100条，按时间倒序返回
+    策略：从 before_ms 开始向前取，直到所有数据都在 after_ms 之后
+    """
     all_klines = []
-    current = start_ms
-    step_ms = interval_to_ms(interval) * MAX_LIMIT
+    # OKX 用 after 做翻页游标（下一页从 after 时间之前继续取）
+    cursor = before_ms + 1   # 从结束时间开始，向前取
 
-    while current < end_ms:
+    while True:
         params = {
-            "symbol": symbol,
-            "interval": interval,
-            "startTime": current,
-            "endTime": min(current + step_ms - 1, end_ms),
-            "limit": MAX_LIMIT,
+            "instId": inst_id,
+            "bar": bar,
+            "after": str(cursor),
+            "before": str(after_ms),  # 只取 after_ms 之后的
+            "limit": str(MAX_LIMIT),
         }
         try:
             resp = requests.get(BASE_URL, params=params, timeout=20)
             resp.raise_for_status()
-            data = resp.json()
+            body = resp.json()
         except Exception as e:
-            print(f"  [ERROR] {symbol} {interval} 请求失败: {e}")
+            print(f"  [ERROR] {inst_id} {bar} 请求失败: {e}")
             break
 
+        if body.get("code") != "0":
+            print(f"  [ERROR] {inst_id} {bar} API 错误: {body.get('msg')}")
+            break
+
+        data = body.get("data", [])
         if not data:
             break
 
         all_klines.extend(data)
-        current = data[-1][6] + 1   # close_time + 1ms
-        time.sleep(0.2)             # 避免触发频率限制
 
+        # OKX 返回的是倒序（最新在前），最后一条是最早的
+        oldest_ts = int(data[-1][0])
+        if oldest_ts <= after_ms or len(data) < MAX_LIMIT:
+            break
+        cursor = oldest_ts   # 继续向前取
+        time.sleep(0.2)
+
+    # 过滤掉超出范围的数据，并按时间正序排列
+    all_klines = [k for k in all_klines if after_ms <= int(k[0]) <= before_ms]
+    all_klines.sort(key=lambda k: int(k[0]))
     return all_klines
 
 
@@ -93,28 +118,29 @@ def run():
     end_ms   = int((yesterday + timedelta(days=1) - timedelta(milliseconds=1)).timestamp() * 1000)
     date_str = yesterday.strftime("%Y%m%d")
 
-    print(f"下载日期范围：{yesterday.strftime('%Y-%m-%d')} UTC (昨天整天)")
+    print(f"下载日期：{yesterday.strftime('%Y-%m-%d')} UTC（昨天整天）")
     print(f"  start_ms={start_ms}  end_ms={end_ms}")
+
     tmpdir = tempfile.mkdtemp()
     zip_path = os.path.join(tmpdir, f"crypto_klines_{date_str}.zip")
 
     csv_files = []
-    total = len(SYMBOLS) * len(INTERVALS)
+    total = len(SYMBOLS_OKX) * len(INTERVALS_OKX)
     done = 0
 
-    print(f"开始下载，共 {total} 个任务...")
+    print(f"开始下载，共 {total} 个任务（数据源：OKX）...")
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for symbol in SYMBOLS:
-            for interval in INTERVALS:
+        for sym_okx, sym_label in zip(SYMBOLS_OKX, SYMBOLS_LABEL):
+            for iv_okx, iv_label in zip(INTERVALS_OKX, INTERVALS_LABEL):
                 done += 1
-                print(f"[{done}/{total}] {symbol} {interval} ...")
-                klines = fetch_klines(symbol, interval, start_ms, end_ms)
+                print(f"[{done}/{total}] {sym_label} {iv_label} ...")
+                klines = fetch_klines_okx(sym_okx, iv_okx, start_ms, end_ms)
                 if klines:
-                    csv_name = f"{symbol}_{interval}_{date_str}.csv"
-                    csv_path = os.path.join(tmpdir, csv_name)
-                    save_csv(klines, csv_path)
-                    zf.write(csv_path, csv_name)
+                    csv_name = f"{sym_label}_{iv_label}_{date_str}.csv"
+                    csv_path_file = os.path.join(tmpdir, csv_name)
+                    save_csv(klines, csv_path_file)
+                    zf.write(csv_path_file, csv_name)
                     csv_files.append(csv_name)
                     print(f"  -> {len(klines)} 条 K 线，已保存 {csv_name}")
                 else:
