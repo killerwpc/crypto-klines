@@ -1,18 +1,15 @@
 """
-OKX K线数据下载器（昨天整天数据）
+OKX K线数据下载器（增量累积模式）
 支持多币种 × 多周期，保存为 CSV，打包 ZIP 后发邮件
 
 使用 OKX 公开 API（www.okx.com/api/v5/market/history-candles），
 无需 API Key，对全球 IP 开放（GitHub Actions 可正常访问）。
-每次只拉昨天一整天（UTC 00:00 ~ 23:59:59）的数据。
 
-OKX K线字段：ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm
-  ts        - 开盘时间（毫秒时间戳）
-  o/h/l/c   - 开高低收价格
-  vol       - 成交量（张数，对应 BTC 合约则是张）
-  volCcy    - 成交量（币种单位，e.g. BTC）
-  volCcyQuote - 成交额（USDT）
-  confirm   - 是否已完成该K线（0=未完成 1=已完成）
+增量累积逻辑：
+- 每次运行时拉取最新数据（当前时间往前推一定数量的K线）
+- 与现有 CSV 合并去重，确保持续累积
+- 15分钟周期：96根（覆盖完整1天）
+- 时间偏移：当前时间 + 5小时作为截止时间
 """
 
 import os
@@ -22,6 +19,7 @@ import zipfile
 import requests
 import tempfile
 from datetime import datetime, timezone, timedelta
+from collections import OrderedDict
 
 # ── 配置 ──────────────────────────────────────────────
 # OKX 品种格式：BTC-USDT-SWAP（永续合约）
@@ -32,8 +30,23 @@ SYMBOLS_LABEL = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"]   # 用于文件命
 INTERVALS_OKX   = ["15m", "1H", "4H", "1D"]
 INTERVALS_LABEL = ["15m", "1h", "4h", "1d"]    # 用于文件命名
 
+# 各周期需要拉取的K线条数（确保覆盖完整）
+# 15m: 96根 = 24小时 = 1天
+# 1h: 24根 = 24小时
+# 4h: 6根 = 24小时
+# 1d: 365 * 2 = 730根 ≈ 2年（这里只拉最近2年）
+KLINE_COUNTS = {
+    "15m": 96,    # 96根 = 24小时
+    "1H": 24,     # 24根 = 24小时
+    "4H": 6,      # 6根 = 24小时
+    "1D": 730,    # 2年
+}
+
 MAX_LIMIT = 100             # OKX 单次最多 100 根（history-candles 接口）
 BASE_URL = "https://www.okx.com/api/v5/market/history-candles"
+
+# 数据目录（持久化存储累积数据）
+DATA_DIR = os.environ.get("DATA_DIR", "/tmp/crypto_data")
 
 # 邮件配置（从环境变量读取）
 SENDER_EMAIL    = os.environ.get("SENDER_EMAIL", "")
@@ -45,27 +58,31 @@ COLUMNS = ["ts", "open", "high", "low", "close",
 
 
 # ── K线下载 ───────────────────────────────────────────
-def fetch_klines_okx(inst_id: str, bar: str, after_ms: int, before_ms: int) -> list:
+def fetch_klines_okx(inst_id: str, bar: str, limit: int) -> list:
     """
-    拉取 OKX 历史 K 线，分页拉全指定时间范围。
-    OKX history-candles 接口：
-      - after:  返回该时间戳之前的数据（不含该时间戳），即向前翻页的游标
-      - before: 返回该时间戳之后的数据（不含该时间戳）
-      - limit:  每次最多100条，按时间倒序返回
-    策略：从 before_ms 开始向前取，直到所有数据都在 after_ms 之后
+    拉取 OKX 最新 K 线（从当前时间往前取 limit 根）。
+    OKX history-candles 接口返回倒序（最新在前）。
     """
     all_klines = []
-    # OKX 用 after 做翻页游标（下一页从 after 时间之前继续取）
-    cursor = before_ms + 1   # 从结束时间开始，向前取
-
-    while True:
+    
+    while len(all_klines) < limit:
+        fetch_count = min(MAX_LIMIT, limit - len(all_klines))
+        # 第一次：after 参数为空，取最新的
+        # 后续：用最后一条的时间戳作为 after，继续向前取
+        if not all_klines:
+            after_param = None
+        else:
+            # 用最旧的那条作为游标（继续往前取）
+            after_param = str(int(all_klines[-1][0]) - 1)
+        
         params = {
             "instId": inst_id,
             "bar": bar,
-            "after": str(cursor),
-            "before": str(after_ms),  # 只取 after_ms 之后的
-            "limit": str(MAX_LIMIT),
+            "limit": str(fetch_count),
         }
+        if after_param:
+            params["after"] = after_param
+            
         try:
             resp = requests.get(BASE_URL, params=params, timeout=20)
             resp.raise_for_status()
@@ -83,22 +100,30 @@ def fetch_klines_okx(inst_id: str, bar: str, after_ms: int, before_ms: int) -> l
             break
 
         all_klines.extend(data)
-
-        # OKX 返回的是倒序（最新在前），最后一条是最早的
-        oldest_ts = int(data[-1][0])
-        if oldest_ts <= after_ms or len(data) < MAX_LIMIT:
+        
+        if len(data) < MAX_LIMIT:
             break
-        cursor = oldest_ts   # 继续向前取
         time.sleep(0.2)
-
-    # 过滤掉超出范围的数据，并按时间正序排列
-    all_klines = [k for k in all_klines if after_ms <= int(k[0]) <= before_ms]
+    
+    # 按时间正序排列
     all_klines.sort(key=lambda k: int(k[0]))
     return all_klines
 
 
+def load_existing_csv(filepath: str) -> dict:
+    """读取现有 CSV，返回 {ts: [row]} 字典用于去重"""
+    existing = OrderedDict()
+    if os.path.exists(filepath):
+        with open(filepath, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                existing[row["ts"]] = row
+    return existing
+
+
 def save_csv(klines: list, filepath: str):
     """将 K 线数据保存为 CSV"""
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
     with open(filepath, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(COLUMNS)
@@ -106,45 +131,82 @@ def save_csv(klines: list, filepath: str):
             writer.writerow(k)
 
 
+def merge_klines(existing: dict, new_klines: list) -> list:
+    """合并新旧数据，去重并按时间正序排列"""
+    for k in new_klines:
+        ts = k[0]  # ts 是第一列
+        if ts not in existing:
+            existing[ts] = k
+    
+    # 按时间正序
+    sorted_klines = list(existing.values())
+    sorted_klines.sort(key=lambda k: int(k[0]))
+    return sorted_klines
+
+
 # ── 主流程 ────────────────────────────────────────────
 def run():
-    now_utc = datetime.now(timezone.utc)
-
-    # 只拉昨天整天（UTC 00:00:00 ~ 23:59:59.999）
-    yesterday = (now_utc - timedelta(days=1)).replace(
-        hour=0, minute=0, second=0, microsecond=0
-    )
-    start_ms = int(yesterday.timestamp() * 1000)
-    end_ms   = int((yesterday + timedelta(days=1) - timedelta(milliseconds=1)).timestamp() * 1000)
-    date_str = yesterday.strftime("%Y%m%d")
-
-    print(f"下载日期：{yesterday.strftime('%Y-%m-%d')} UTC（昨天整天）")
-    print(f"  start_ms={start_ms}  end_ms={end_ms}")
-
+    # 时间偏移：当前时间 + 5小时
+    now_utc = datetime.now(timezone.utc) + timedelta(hours=5)
+    now_ms = int(now_utc.timestamp() * 1000)
+    date_str = now_utc.strftime("%Y%m%d")
+    
+    print(f"运行时间：{now_utc.strftime('%Y-%m-%d %H:%M')} UTC+5")
+    print(f"截止时间戳：{now_ms}")
+    
+    # 创建数据目录
+    os.makedirs(DATA_DIR, exist_ok=True)
+    
+    # 创建临时目录用于打包
     tmpdir = tempfile.mkdtemp()
     zip_path = os.path.join(tmpdir, f"crypto_klines_{date_str}.zip")
-
+    
     csv_files = []
     total = len(SYMBOLS_OKX) * len(INTERVALS_OKX)
     done = 0
-
-    print(f"开始下载，共 {total} 个任务（数据源：OKX）...")
-
+    
+    print(f"开始增量下载，共 {total} 个任务（数据源：OKX）...")
+    
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for sym_okx, sym_label in zip(SYMBOLS_OKX, SYMBOLS_LABEL):
             for iv_okx, iv_label in zip(INTERVALS_OKX, INTERVALS_LABEL):
                 done += 1
-                print(f"[{done}/{total}] {sym_label} {iv_label} ...")
-                klines = fetch_klines_okx(sym_okx, iv_okx, start_ms, end_ms)
-                if klines:
-                    csv_name = f"{sym_label}_{iv_label}_{date_str}.csv"
-                    csv_path_file = os.path.join(tmpdir, csv_name)
-                    save_csv(klines, csv_path_file)
+                
+                # 永久数据文件路径
+                csv_name = f"{sym_label}_{iv_label}.csv"
+                csv_path_file = os.path.join(DATA_DIR, csv_name)
+                
+                # 需要拉取的K线数量
+                kline_count = KLINE_COUNTS.get(iv_okx, 100)
+                
+                print(f"[{done}/{total}] {sym_label} {iv_label} (拉取最新{kline_count}根) ...")
+                
+                # 拉取最新数据
+                new_klines = fetch_klines_okx(sym_okx, iv_okx, kline_count)
+                
+                if new_klines:
+                    # 读取现有数据
+                    existing = load_existing_csv(csv_path_file)
+                    
+                    # 合并去重
+                    merged = merge_klines(existing, new_klines)
+                    
+                    # 保存
+                    save_csv(merged, csv_path_file)
+                    
+                    # 加入 ZIP
                     zf.write(csv_path_file, csv_name)
                     csv_files.append(csv_name)
-                    print(f"  -> {len(klines)} 条 K 线，已保存 {csv_name}")
+                    print(f"  -> 现有 {len(existing)} + 新增 {len(new_klines)} = 合并 {len(merged)} 根")
                 else:
-                    print(f"  -> 无数据")
+                    # 无新数据时，也尝试打包现有文件
+                    if os.path.exists(csv_path_file):
+                        existing = load_existing_csv(csv_path_file)
+                        zf.write(csv_path_file, csv_name)
+                        csv_files.append(csv_name)
+                        print(f"  -> 无新数据，使用现有 {len(existing)} 根")
+                    else:
+                        print(f"  -> 无数据")
 
     print(f"\n打包完成：{zip_path}")
     print(f"包含 {len(csv_files)} 个 CSV 文件")
